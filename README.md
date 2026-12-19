@@ -11,7 +11,7 @@
 
 ### 1. 第三方角色卡资源加载（CSP / 沙箱）
 
-- **CSP 具体域名放行**：为角色卡/预设/世界书/正则/助手脚本里出现的外部资源提取具体 origin，并合并进 MCP App 的 `connectDomains`；新增 `*.r2.dev`、`*.r2.cloudflarestorage.com`、`*.imgckr.com`、`*.xieka.icu`、`*.jurieo.com`、`*.pages.dev`、`*.workers.dev`、`*.github.io`、`esm.run`、`cdn.skypack.dev`、`at.alicdn.com`、`fontsapi.zeoseven.com` 等常用源（只写具体域名，不写裸协议源，避免被宿主丢弃）。
+- **CSP 具体域名放行**：为角色卡/预设/世界书/正则/助手脚本里出现的外部资源提取具体 origin，并写入 MCP App 的 `resourceDomains`（按宿主 CSP 约定负责脚本/样式/图片/字体/媒体）；`connectDomains`（fetch/XHR/WS）仍只保留静态公共 CDN 白名单，避免不可信卡片外泄剧情/状态数据。新增 `*.r2.dev`、`*.r2.cloudflarestorage.com`、`*.imgckr.com`、`*.xieka.icu`、`*.jurieo.com`、`*.pages.dev`、`*.workers.dev`、`*.github.io`、`esm.run`、`cdn.skypack.dev`、`at.alicdn.com`、`fontsapi.zeoseven.com` 等常用源（只写具体域名，不写裸协议源，避免被宿主丢弃）。
 - **协议相对链接识别**：识别 `href="//..."`、`src="//..."`、`url(//...)` 形式的外链域名，同时避免把 JS 注释里的 `//` 误判为外链。
 - **`no-referrer` meta**：宿主页面与沙箱均带 `no-referrer`，减少图床/字体防盗链问题。
 - **Blob 动态 import 兼容**：宿主 CSP 的 `script-src` 不允许 `blob:`，沙箱把 `URL.createObjectURL` 产生的 Blob 模块记录下来，`import(blobUrl)` 改为内联 `<script type="module">` 执行，解决 `Failed to fetch dynamically imported module: blob:https://...`。

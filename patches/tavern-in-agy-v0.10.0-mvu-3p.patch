@@ -1,5 +1,5 @@
 diff --git a/src/agy/mcp-server.ts b/src/agy/mcp-server.ts
-index ce5213b..9157fca 100644
+index ce5213b..85d6111 100644
 --- a/src/agy/mcp-server.ts
 +++ b/src/agy/mcp-server.ts
 @@ -133,7 +133,8 @@ function loadAppHtml(): string {
@@ -103,21 +103,12 @@ index ce5213b..9157fca 100644
  // UI Resource (SEP-1865 MCP App) with dynamic image-host CSP resourceDomains
  // and strictly bounded static CDN connectDomains.
  export function buildAppResourceMetadata(resourceDomains = collectDynamicResourceDomains()) {
-+  // TAVERN_3P_SAFE_PATCH: connect-src only accepts concrete origins (scheme + host),
-+  // so merge validated static CDN origins with validated card/preset third-party origins.
-+  const connectDomains = Array.from(new Set([...TRUSTED_CONNECT_DOMAINS, ...resourceDomains]));
++  // Dynamic card/preset/lorebook origins go into `resourceDomains` only (scripts, styles,
++  // images, fonts, media). `connectDomains` (fetch/XHR/WebSocket) stays restricted to the
++  // static public-CDN allowlist so untrusted cards cannot exfiltrate story/state data.
    return {
      description: 'TavernInAGY interactive Roleplay console',
      mimeType: 'text/html;profile=mcp-app',
-@@ -665,7 +703,7 @@ export function buildAppResourceMetadata(resourceDomains = collectDynamicResourc
-         prefersBorder: false,
-         csp: {
-           resourceDomains,
--          connectDomains: [...TRUSTED_CONNECT_DOMAINS],
-+          connectDomains,
-         },
-       },
-     },
 diff --git a/src/core/card-parser.ts b/src/core/card-parser.ts
 index 0b721a1..34ec155 100644
 --- a/src/core/card-parser.ts
@@ -488,7 +479,7 @@ index b81c4ff..b8ae7fa 100644
      <title>TavernInAGY</title>
    </head>
 diff --git a/src/ui/sandbox-shim.ts b/src/ui/sandbox-shim.ts
-index 6244aa1..8b443d8 100644
+index 6244aa1..de44f64 100644
 --- a/src/ui/sandbox-shim.ts
 +++ b/src/ui/sandbox-shim.ts
 @@ -10,6 +10,25 @@ import { buildSandboxExportBridgeScript } from './export-bridge';
@@ -517,7 +508,7 @@ index 6244aa1..8b443d8 100644
  function sandboxJQueryScript(opaque: boolean): string {
    // The Node-side DOM fixture uses the lightweight shim. In a browser every
    // library installation runs in the child document, before its card scripts.
-@@ -355,6 +374,62 @@ window.addEventListener('DOMContentLoaded', function(){
+@@ -355,6 +374,65 @@ window.addEventListener('DOMContentLoaded', function(){
  
  type InlineHelperScript = Pick<TavernHelperScript, 'name' | 'content' | 'id' | 'button'>;
  
@@ -541,46 +532,49 @@ index 6244aa1..8b443d8 100644
 +  const tailMatch = /(['"])(https?:\/\/[^'"\r\n]*)\1(?:\s*(?:with|assert)\s*\{[^}]*\})?[ \t]*;?$/i.exec(rawStatement.trim());
 +  if (!tailMatch) return '';
 +  const urlLiteral = JSON.stringify(tailMatch[2]);
++  const load = `window.__tavernImportModule(${urlLiteral}).catch((function(){ return {}; }))`;
 +  const head = rawStatement.trim().slice(0, tailMatch.index).replace(/^import\b\s*/, '').trim();
 +  if (!head) {
-+    return `await window.__tavernImportModule(${urlLiteral});`;
++    // Side-effect import: start loading without blocking the synchronous remainder of the
++    // script, matching upstream's stripped-import behaviour when the remote module is offline.
++    return `${load};`;
 +  }
 +  const clause = head.replace(/\s*\bfrom\s*$/, '').trim();
 +  if (!clause) {
-+    return `await window.__tavernImportModule(${urlLiteral});`;
++    return `${load};`;
 +  }
 +  const nsOnly = /^\*\s+as\s+([$\p{ID_Continue}]+)$/u.exec(clause);
 +  if (nsOnly) {
-+    return `const ${nsOnly[1]} = await window.__tavernImportModule(${urlLiteral});`;
++    return `const ${nsOnly[1]} = await ${load};`;
 +  }
 +  const namedOnly = /^\{([\s\S]*)\}$/.exec(clause);
 +  if (namedOnly) {
 +    const bindings = formatDestructuredNamedBindings(namedOnly[1]);
 +    return bindings
-+      ? `const { ${bindings} } = await window.__tavernImportModule(${urlLiteral});`
-+      : `await window.__tavernImportModule(${urlLiteral});`;
++      ? `const { ${bindings} } = await ${load};`
++      : `await ${load};`;
 +  }
 +  const defAndNs = /^([$\p{ID_Continue}]+)\s*,\s*\*\s+as\s+([$\p{ID_Continue}]+)$/u.exec(clause);
 +  if (defAndNs) {
-+    return `const ${defAndNs[2]} = await window.__tavernImportModule(${urlLiteral}), ${defAndNs[1]} = ${defAndNs[2]}?.default;`;
++    return `const ${defAndNs[2]} = await ${load}, ${defAndNs[1]} = ${defAndNs[2]}?.default;`;
 +  }
 +  const defAndNamed = /^([$\p{ID_Continue}]+)\s*,\s*\{([\s\S]*)\}$/u.exec(clause);
 +  if (defAndNamed) {
 +    const bindings = formatDestructuredNamedBindings(defAndNamed[2]);
 +    return bindings
-+      ? `const { default: ${defAndNamed[1]}, ${bindings} } = await window.__tavernImportModule(${urlLiteral});`
-+      : `const ${defAndNamed[1]} = (await window.__tavernImportModule(${urlLiteral}))?.default;`;
++      ? `const { default: ${defAndNamed[1]}, ${bindings} } = await ${load};`
++      : `const ${defAndNamed[1]} = (await ${load})?.default;`;
 +  }
 +  if (/^[$\p{ID_Continue}]+$/u.test(clause)) {
-+    return `const ${clause} = (await window.__tavernImportModule(${urlLiteral}))?.default;`;
++    return `const ${clause} = (await ${load})?.default;`;
 +  }
-+  return `await window.__tavernImportModule(${urlLiteral});`;
++  return `await ${load};`;
 +}
 +
  type BuiltinHelperModule = 'zod' | 'lodash' | 'jquery' | 'yaml' | 'mvu_zod';
  
  function getBuiltinHelperModule(specifier: string): BuiltinHelperModule | undefined {
-@@ -438,7 +513,15 @@ const INLINE_HELPER_MODULE_RESOLVER = `(module, member) => {
+@@ -438,7 +516,15 @@ const INLINE_HELPER_MODULE_RESOLVER = `(module, member) => {
  }`;
  
  /** Only rewrite module declarations. Cards often embed example scripts in template strings. */
@@ -597,7 +591,7 @@ index 6244aa1..8b443d8 100644
    const imports: string[] = [];
    let result = '';
    let cursor = 0;
-@@ -470,7 +553,7 @@ export function sanitizeHelperScriptForInlineStage(content: string, resolver = '
+@@ -470,7 +556,7 @@ export function sanitizeHelperScriptForInlineStage(content: string, resolver = '
        if (isImport) {
          const offset = index + statement[0].indexOf(statement[2]) + 1;
          const specifier = content.slice(offset, offset + statement[3].length);
@@ -606,7 +600,7 @@ index 6244aa1..8b443d8 100644
          const bindings = builtin && bindBuiltinHelperImport(statement[1] ?? '', builtin, resolver);
          if (bindings) {
            // Module bindings are available before the script body, including before a later import.
-@@ -478,6 +561,8 @@ export function sanitizeHelperScriptForInlineStage(content: string, resolver = '
+@@ -478,6 +564,8 @@ export function sanitizeHelperScriptForInlineStage(content: string, resolver = '
            replacement = '\n';
          } else if (!/^https?:\/\//i.test(specifier)) {
            continue;
@@ -615,7 +609,7 @@ index 6244aa1..8b443d8 100644
          }
        } else if (statement[1]) {
          replacement = '// [stripped export]\n';
-@@ -517,7 +602,7 @@ function buildInlineHelperTags(scripts: InlineHelperScript[]): string {
+@@ -517,7 +605,7 @@ function buildInlineHelperTags(scripts: InlineHelperScript[]): string {
      const name = safeJsonForInlineScript(script.name);
      let resolver = '__tavernImport';
      while (content.includes(resolver)) resolver += '_';
@@ -624,7 +618,7 @@ index 6244aa1..8b443d8 100644
      tags.push(
        `<script>window.__TAVERN_CURRENT_SCRIPT__ = ${name}; window.__TAVERN_CURRENT_SCRIPT_ID__ = ${id};</script>`,
        `<script>
-@@ -549,6 +634,83 @@ export function buildHelperScriptsStageHtml(scripts: InlineHelperScript[]): stri
+@@ -549,6 +637,83 @@ export function buildHelperScriptsStageHtml(scripts: InlineHelperScript[]): stri
    return `<div id="tavern-helper-stage" style="min-height:1px;position:relative;"></div>\n${buildInlineHelperTags(scripts)}`;
  }
  
@@ -708,7 +702,7 @@ index 6244aa1..8b443d8 100644
  /**
   * Builds a self-contained HTML `srcDoc` with a rich, CSP-safe runtime shim supporting
   * `getCurrentMessageId()`, range-aware `getChatMessages(range)`, `getLastMessageId()`,
-@@ -556,6 +718,7 @@ export function buildHelperScriptsStageHtml(scripts: InlineHelperScript[]): stri
+@@ -556,6 +721,7 @@ export function buildHelperScriptsStageHtml(scripts: InlineHelperScript[]): stri
   * `window.z` (Zod v4), `window.Mvu`, `registerMvuSchema`, and `waitGlobalInitialized`.
   */
  export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions): string {
@@ -716,7 +710,7 @@ index 6244aa1..8b443d8 100644
    const chatMessages = opts.liteProseMode
      ? []
      : (opts.storyTurns ?? []).map((t) => ({
-@@ -704,6 +867,78 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
+@@ -704,6 +870,78 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
    }
    const LISTENERS = new Map();
    const apiRequests = new Map();
@@ -795,7 +789,7 @@ index 6244aa1..8b443d8 100644
    if (typeof window.fetch === 'function') {
      const requestPrefix = Math.random().toString(36).slice(2);
      let sequence = 0;
-@@ -824,15 +1059,38 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
+@@ -824,15 +1062,38 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
    }
  
    // Expose authentic full Lodash, Zod v4 & js-yaml from parent MCP App bundle (zero external CDN dependency)
@@ -840,7 +834,7 @@ index 6244aa1..8b443d8 100644
      }
    } catch(e){}
  
-@@ -1166,6 +1424,45 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
+@@ -1166,6 +1427,45 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
      } catch(e){}
      eventEmit('VARIABLES_UPDATED', STAT);
    }
@@ -886,7 +880,7 @@ index 6244aa1..8b443d8 100644
    function resolveMessage(id){
      const host = helperHostChat();
      const rows = host || CHAT;
-@@ -1194,8 +1491,13 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
+@@ -1194,8 +1494,13 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
    function readScopeTarget(option){
      if (!isScopeOption(option) || option.type === 'message') {
        if (isScopeOption(option) && option.type === 'message' && option.message_id !== undefined && option.message_id !== 'latest' && option.message_id !== -1 && option.message_id !== '-1') {
@@ -902,7 +896,7 @@ index 6244aa1..8b443d8 100644
          const sd = (vars && typeof vars === 'object' && vars.stat_data && typeof vars.stat_data === 'object') ? vars.stat_data : vars;
          return { kind: 'message', data: sd || {}, hasExplicitMessage: true, rawMessageVars: vars };
        }
-@@ -1212,14 +1514,23 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
+@@ -1212,14 +1517,23 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
    }
    function writeScopeTarget(target, nextObj, option){
      const cleaned = cloneDeep(nextObj && typeof nextObj === 'object' ? nextObj : {});
@@ -927,7 +921,7 @@ index 6244aa1..8b443d8 100644
      }
      if (target.kind === 'script') {
        const resolvedKey = setScriptScopeBucket(target.scriptId, cleaned);
-@@ -1232,9 +1543,9 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
+@@ -1232,9 +1546,9 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
    }
    function getVariables(option){
      if (option?.type === 'message') {
@@ -939,7 +933,7 @@ index 6244aa1..8b443d8 100644
        return vars ? cloneDeep(vars) : {};
      }
      const target = readScopeTarget(option);
-@@ -1398,19 +1709,25 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
+@@ -1398,19 +1712,25 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
      const hostMessages = parentContext()?.chat;
      return Array.isArray(hostMessages) ? hostMessages : null;
    }
@@ -972,7 +966,7 @@ index 6244aa1..8b443d8 100644
    }
    function contextChat(){
      const host = helperHostChat();
-@@ -1439,7 +1756,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
+@@ -1439,7 +1759,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
      return selected.map(row => {
        const swipe = row.swipe_id ?? 0;
        const swipes = row.swipes ?? [row.message];
@@ -981,7 +975,7 @@ index 6244aa1..8b443d8 100644
        const swipesData = swipes.map((_, i) => variables[i] ?? {});
        return cloneDeep({ extra: {}, ...row, data: swipesData[swipe] ?? {}, swipe_id: swipe, swipes, swipes_data: swipesData });
      });
-@@ -2515,11 +2832,28 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
+@@ -2515,11 +2835,28 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
    const eventTypes = ${safeJsonForInlineScript(ST_EVENT_TYPES)};
    const eventSource = { on: eventOn, once: eventOnce, makeFirst: eventMakeFirst, makeLast: eventMakeLast, off: eventRemoveListener, removeListener: eventRemoveListener, emit: eventEmit, emitAndWait: eventEmitAndWait };
    const getRequestHeaders = () => ({ 'Content-Type': 'application/json' });
@@ -1010,7 +1004,7 @@ index 6244aa1..8b443d8 100644
      get chatId(){ return chatId; },
      onlineStatus: 'connected',
      isSendPress: false,
-@@ -2538,6 +2872,8 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
+@@ -2538,6 +2875,8 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
          name2: CHAR,
          characterId: 0,
          groupId: null,
@@ -1019,7 +1013,7 @@ index 6244aa1..8b443d8 100644
          chatId,
          onlineStatus: 'connected',
          isSendPress: false,
-@@ -2671,17 +3007,127 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
+@@ -2671,17 +3010,127 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
    // registerMvuSchema used to push a { stat_data: ... }-shaped schema into REGISTERED_SCHEMAS,
    // where a successful safeParse would replace STAT with a zod-stripped clone. Keep it an
    // explicit no-op instead (registerMvuSchema remains the only runtime schema entry point).
@@ -1147,7 +1141,7 @@ index 6244aa1..8b443d8 100644
      getMvuData: function(option){
        if (option && typeof option === 'object' && (option.type === 'message' || typeof option.message_id === 'number' || typeof option.message_id === 'string')) {
          const vars = getVariables(Object.assign({}, option, { type: 'message' }));
-@@ -2691,6 +3137,9 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
+@@ -2691,6 +3140,9 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
      },
      replaceMvuData: function(next, option){
        requireWritableMessage(option);
@@ -1157,7 +1151,7 @@ index 6244aa1..8b443d8 100644
        const prevSnap = makeMvuSnapshot(STAT);
        const unwrapped = (next && typeof next === 'object' && next.stat_data && typeof next.stat_data === 'object') ? next.stat_data : next;
        const derived = runRegisteredSchemas(unwrapped || {}, false);
-@@ -3207,6 +3656,126 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
+@@ -3207,6 +3659,126 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
    window.jQuery = jQueryShim;
    window.$ = jQueryShim;
  
@@ -1284,7 +1278,7 @@ index 6244aa1..8b443d8 100644
    try {
      const parentEvents = window.parent.SillyTavern?.getContext().eventSource;
      if (parentEvents && window.parent !== window) {
-@@ -3612,6 +4181,9 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
+@@ -3612,6 +4184,9 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
  html,body{margin:0;padding:4px;height:auto!important;min-height:0!important;background:transparent;color:#e5d9c3;font-family:"Noto Serif SC","Source Han Serif SC",system-ui,sans-serif;box-sizing:border-box;}
  *,*::before,*::after{box-sizing:inherit;}
  </style>`;
@@ -1294,7 +1288,7 @@ index 6244aa1..8b443d8 100644
  
    // Only inspect the document prolog. Card scripts and templates can contain literal HTML tags.
    const prolog = /\s+|<!--[\s\S]*?-->|<!doctype\b[^>]*>|<(html|head)(?=[\s>])(?:[^>"']|"[^"]*"|'[^']*')*>/iy;
-@@ -3619,11 +4191,11 @@ html,body{margin:0;padding:4px;height:auto!important;min-height:0!important;back
+@@ -3619,11 +4194,11 @@ html,body{margin:0;padding:4px;height:auto!important;min-height:0!important;back
    for (let token = prolog.exec(rawHtml); token; token = prolog.exec(rawHtml)) {
      const tag = token[1]?.toLowerCase();
      if (tag === 'head') {
@@ -1385,10 +1379,10 @@ index f88111e..0f5582e 100644
    it('#16 applyMvuUpdates handles nested JSONPatch arrays and _.set/_.assign strings containing ) and ;', () => {
 diff --git a/tests/external-links-patch.test.ts b/tests/external-links-patch.test.ts
 new file mode 100644
-index 0000000..0e48ee5
+index 0000000..166cce8
 --- /dev/null
 +++ b/tests/external-links-patch.test.ts
-@@ -0,0 +1,248 @@
+@@ -0,0 +1,252 @@
 +import vm from 'node:vm';
 +import { describe, expect, it } from 'vitest';
 +import { z as zod4 } from 'zod4';
@@ -1407,25 +1401,26 @@ index 0000000..0e48ee5
 +
 +describe('external links & helper runtime compatibility patch', () => {
 +  it('rewrites all HTTP(S) static ESM import forms into async runtime module loads when runtimeImport is enabled', () => {
++    const safeLoad = (url: string) => `window.__tavernImportModule(${JSON.stringify(url)}).catch((function(){ return {}; }))`;
 +    expect(rewriteHttpStaticImportStatement("import 'https://phone-ctn.pages.dev/index.js';")).toBe(
-+      'await window.__tavernImportModule("https://phone-ctn.pages.dev/index.js");',
++      `${safeLoad('https://phone-ctn.pages.dev/index.js')};`,
 +    );
 +    expect(
 +      rewriteHttpStaticImportStatement(
 +        "import { registerMvuSchema } from 'https://testingcf.jsdelivr.net/gh/StageDog/tavern_resource/dist/util/mvu_zod.js';",
 +      ),
 +    ).toBe(
-+      'const { registerMvuSchema } = await window.__tavernImportModule("https://testingcf.jsdelivr.net/gh/StageDog/tavern_resource/dist/util/mvu_zod.js");',
++      `const { registerMvuSchema } = await ${safeLoad('https://testingcf.jsdelivr.net/gh/StageDog/tavern_resource/dist/util/mvu_zod.js')};`,
 +    );
 +    expect(
 +      rewriteHttpStaticImportStatement('import * as THREE from "https://esm.sh/three@0.170.0";'),
-+    ).toBe('const THREE = await window.__tavernImportModule("https://esm.sh/three@0.170.0");');
++    ).toBe(`const THREE = await ${safeLoad('https://esm.sh/three@0.170.0')};`);
 +    expect(
 +      rewriteHttpStaticImportStatement(
 +        "import fallback, { alpha, beta as renamed } from 'https://esm.run/pkg';",
 +      ),
 +    ).toBe(
-+      'const { default: fallback, alpha, beta: renamed } = await window.__tavernImportModule("https://esm.run/pkg");',
++      `const { default: fallback, alpha, beta: renamed } = await ${safeLoad('https://esm.run/pkg')};`,
 +    );
 +
 +    const code = sanitizeHelperScriptForInlineStage(
@@ -1436,7 +1431,7 @@ index 0000000..0e48ee5
 +      ].join('\n'),
 +      { runtimeImport: true },
 +    );
-+    expect(code).toContain('await window.__tavernImportModule("https://phone-ctn.pages.dev/index.js");');
++    expect(code).toContain(`${safeLoad('https://phone-ctn.pages.dev/index.js')};`);
 +    expect(code).toContain('const { registerMvuSchema } = await window.__tavernImportModule(');
 +  });
 +
@@ -1635,5 +1630,8 @@ index 0000000..0e48ee5
 +    expect(TRUSTED_CONNECT_DOMAINS).toContain('https://fontsapi.zeoseven.com');
 +    const meta = buildAppResourceMetadata(domains);
 +    expect(meta._meta.ui.csp.resourceDomains).toContain('https://lore-cdn.example');
++    // Dynamic card origins must stay out of connectDomains (fetch/XHR/WS) to prevent exfiltration.
++    expect(meta._meta.ui.csp.connectDomains).not.toContain('https://lore-cdn.example');
++    expect(meta._meta.ui.csp.connectDomains).toContain('https://testingcf.jsdelivr.net');
 +  });
 +});
