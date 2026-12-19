@@ -133,6 +133,91 @@ index 0b721a1..34ec155 100644
      if (m.includes('w3.org') || m.includes('..')) continue;
      try {
        const u = new URL(m);
+diff --git a/src/core/prompt-assembler.ts b/src/core/prompt-assembler.ts
+index c517a56..ba23e55 100644
+--- a/src/core/prompt-assembler.ts
++++ b/src/core/prompt-assembler.ts
+@@ -31,6 +31,49 @@ export function hashText(text: string): string {
+   return crypto.createHash('sha1').update(text).digest('hex').slice(0, 12);
+ }
+ 
++/** Legacy wrapper/protocol tokens used by some community presets (e.g. "我即浪潮" wave preset). */
++const LEGACY_WAVE_PROTOCOL_RE = /<wave_plan\b|<wave_options\b|我即浪潮/i;
++
++function presetDeclaresLegacyWaveProtocol(preset: Preset | null): boolean {
++  if (!preset) return false;
++  if (LEGACY_WAVE_PROTOCOL_RE.test(preset.name || '')) return true;
++  for (const item of preset.prompts ?? []) {
++    if (item && typeof item.content === 'string' && LEGACY_WAVE_PROTOCOL_RE.test(item.content)) return true;
++  }
++  return false;
++}
++
++/**
++ * Strips wrappers left in persisted story history by a previously active preset when the current
++ * preset no longer uses that protocol. Prevents the model from imitating stale formats on resume.
++ */
++export function stripStalePresetArtifacts(text: string, preset: Preset | null): string {
++  if (!text) return text;
++  if (presetDeclaresLegacyWaveProtocol(preset)) return text;
++  return text
++    .replace(/<wave_plan\b[^>]*>[\s\S]*?<\/wave_plan>\s*/gi, '')
++    .replace(/<wave_options\b[^>]*>[\s\S]*?<\/wave_options>\s*/gi, '')
++    .replace(/<!--\s*wave-clock:[^>]*?-->\s*/gi, '')
++    .replace(/^\s+/, '');
++}
++
++/**
++ * Appended at the tail of every injected prompt so a long conversation whose earlier history still
++ * contains another preset's prompt/identity/format is overridden by the active preset.
++ */
++export function buildPresetOverrideNotice(preset: Preset | null): string {
++  if (!preset) return '';
++  const lines = [
++    '[当前预设锁定 · 最高优先级]',
++    `当前生效预设：「${preset.name}」（${preset.id}）。`,
++    '只遵循本轮注入的当前预设、角色卡与状态设定来写作与排版。',
++  ];
++  lines.push(
++    '本对话更早历史中若残留旧预设的提示词、身份自称、专属标签或输出格式（例如旧预设遗留的规划块、选项块、固定署名或自称），均已作废并被当前预设覆盖：严禁模仿、续写、复述或沿用那些旧标签与旧格式，直接从当前预设要求的格式开始输出。',
++  );
++  return lines.join('\n');
++}
++
+ /**
+  * Splits a large systemMessage into multiple UTF-8 byte-bounded chunks so that
+  * Antigravity's per-step hook message cap (~24 KB) never truncates trailing
+@@ -343,7 +386,8 @@ export function assembleSessionStart(params: {
+   }
+ 
+   if (resumedStoryBlock && resumedStoryBlock.trim()) {
+-    parts.push(resumedStoryBlock.trim());
++    const cleanedResumed = stripStalePresetArtifacts(resumedStoryBlock, preset);
++    if (cleanedResumed.trim()) parts.push(cleanedResumed.trim());
+   }
+ 
+   // 2. Depth >= 1 In-Chat injections (World Info @D>=1 + Preset @D>=1), live state, and Author's Note
+@@ -418,7 +462,8 @@ export function assembleSessionStart(params: {
+   const bopomofoHint =
+     filteredContent.hitCount > 0 ? buildBopomofoFilterHint(config.sensitiveWordFilter) : '';
+   const paddingBlock = buildPromptPaddingBlock(config.promptPadding).block;
+-  const systemMessage = [paddingBlock, filteredContent.text, bopomofoHint, deliveryBlock]
++  const presetOverrideNotice = buildPresetOverrideNotice(preset);
++  const systemMessage = [paddingBlock, filteredContent.text, bopomofoHint, deliveryBlock, presetOverrideNotice]
+     .filter((p) => p.trim().length > 0)
+     .join('\n\n---\n\n');
+ 
+@@ -570,8 +615,9 @@ export function assemblePreInvocation(params: {
+   const preBopomofoHint =
+     filteredPre.hitCount > 0 ? buildBopomofoFilterHint(config.sensitiveWordFilter) : '';
+ 
++  const presetOverrideNotice = buildPresetOverrideNotice(preset);
+   return {
+-    systemMessage: [filteredPre.text, preBopomofoHint].filter(Boolean).join('\n\n'),
++    systemMessage: [filteredPre.text, preBopomofoHint, presetOverrideNotice].filter(Boolean).join('\n\n'),
+     triggeredLorebookKeys: scan.triggered.map((x) => x.entryKey),
+     skippedByCooldown: scan.skippedByCooldown,
+     injectedPostHistory,
 diff --git a/src/core/regex-engine.ts b/src/core/regex-engine.ts
 index b82feca..f8566b2 100644
 --- a/src/core/regex-engine.ts
@@ -1329,9 +1414,18 @@ index 6395cee..e8002aa 100644
    padding: 8px 12px;
    background: rgba(184, 163, 131, 0.08);
 diff --git a/tests/audit-fixes.test.ts b/tests/audit-fixes.test.ts
-index f88111e..0f5582e 100644
+index f88111e..c4aa3b6 100644
 --- a/tests/audit-fixes.test.ts
 +++ b/tests/audit-fixes.test.ts
+@@ -4,7 +4,7 @@ import path from 'node:path';
+ import { describe, expect, it } from 'vitest';
+ import { applyRegexScripts, sanitizeStaticHtml, splitFloorSegments } from '../src/core/regex-engine.js';
+ import { applyMvuUpdates } from '../src/core/mvu-engine.js';
+-import { assembleSessionStart } from '../src/core/prompt-assembler.js';
++import { assemblePreInvocation, assembleSessionStart } from '../src/core/prompt-assembler.js';
+ import { StoryLogStore } from '../src/core/story-log.js';
+ import {
+   createDefaultConfig,
 @@ -141,7 +141,43 @@ describe('Security & engine audit regression tests', () => {
        ],
        { placement: 2, target: 'display', depth: 0 },
@@ -1377,6 +1471,119 @@ index f88111e..0f5582e 100644
    });
  
    it('#16 applyMvuUpdates handles nested JSONPatch arrays and _.set/_.assign strings containing ) and ;', () => {
+@@ -191,6 +227,112 @@ _.assign('meta', 'note', 'foo (bar); baz');
+     }
+   });
+ 
++  it('#18 locks the active preset and strips stale wave-preset wrappers from resumed story history', () => {
++    const card: CharacterCard = {
++      id: 'c-preset-lock',
++      name: '露露',
++      description: '测试角色',
++      personality: '',
++      scenario: '',
++      firstMessage: '开场',
++      messageExample: '',
++      systemPrompt: '',
++      postHistoryInstructions: '',
++      creatorNotes: '',
++      tags: [],
++      importedAt: '',
++    };
++    const meowPreset: Preset = {
++      id: 'meowssiah-test',
++      name: 'Meowssiah-2.1.7 (1)',
++      prompts: [
++        {
++          identifier: 'main',
++          name: 'Main',
++          role: 'system',
++          content: '当前预设：小猫之神。',
++          enabled: true,
++          marker: false,
++          injectionPosition: 0,
++          injectionDepth: 0,
++          injectionOrder: 0,
++          isSectionHeader: false,
++        },
++      ],
++      regexScripts: [],
++      samplingMeta: {},
++      importedAt: '',
++    };
++    const session: SessionRuntime = {
++      conversationId: 'default',
++      turnCount: 1,
++      lastUserInputHash: '',
++      injectedLorebookTurns: {},
++      lastStateInjectedHash: '',
++      lastPostHistoryTurn: 0,
++      recentMessages: [],
++      variables: {},
++      statData: {},
++      state: createDefaultState(),
++      latestOptions: [],
++    };
++    const resumedStoryBlock = [
++      '### Turn 1 (露露)',
++      '<wave_plan>',
++      '我即浪潮。',
++      '旧预设的计划内容',
++      '</wave_plan>',
++      '',
++      '<content>旧正文</content>',
++      '<wave_options>旧选项</wave_options>',
++    ].join('\n');
++
++    const bundle = assembleSessionStart({
++      config: createDefaultConfig(),
++      card,
++      preset: meowPreset,
++      lorebooks: [],
++      session,
++      resumedStoryBlock,
++      currentUserInput: '继续',
++    });
++    expect(bundle.systemMessage).not.toContain('<wave_plan>');
++    expect(bundle.systemMessage).not.toContain('我即浪潮');
++    expect(bundle.systemMessage).not.toContain('旧预设的计划内容');
++    expect(bundle.systemMessage).not.toContain('<wave_options>');
++    expect(bundle.systemMessage).toContain('<content>旧正文</content>');
++    expect(bundle.systemMessage).toContain('[当前预设锁定 · 最高优先级]');
++    expect(bundle.systemMessage).toContain('Meowssiah-2.1.7 (1)');
++    // The override notice must be the final block, closest to generation.
++    expect(bundle.systemMessage.includes('[当前预设锁定 · 最高优先级]')).toBe(true);
++    expect(bundle.systemMessage.indexOf('[当前预设锁定 · 最高优先级]')).toBeGreaterThan(
++      bundle.systemMessage.indexOf('[Story Panel Delivery]'),
++    );
++
++    const pre = assemblePreInvocation({
++      config: createDefaultConfig(),
++      card,
++      preset: meowPreset,
++      lorebooks: [],
++      session,
++      recentMessages: ['继续'],
++    });
++    expect(pre.systemMessage).toContain('[当前预设锁定 · 最高优先级]');
++
++    const wavePreset: Preset = { ...meowPreset, id: 'wave-test', name: '我即浪潮-1214-Clarté' };
++    const waveBundle = assembleSessionStart({
++      config: createDefaultConfig(),
++      card,
++      preset: wavePreset,
++      lorebooks: [],
++      session,
++      resumedStoryBlock,
++      currentUserInput: '继续',
++    });
++    expect(waveBundle.systemMessage).toContain('<wave_plan>');
++    expect(waveBundle.systemMessage).toContain('[当前预设锁定 · 最高优先级]');
++  });
++
+   it('keeps every registered MCP tool name within Antigravity 64-char qualified name limit and bounded to 7 tools', () => {
+     const serverSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/agy/mcp-server.ts'), 'utf8');
+     const prefix = 'mcp_tavern-in-agy_tavern-in-agy_'; // 32 chars
 diff --git a/tests/external-links-patch.test.ts b/tests/external-links-patch.test.ts
 new file mode 100644
 index 0000000..166cce8

@@ -1,4 +1,4 @@
-# TavernInAGY 补丁：第三方资源加载 + MVU 卡片互动修复
+﻿# TavernInAGY 补丁：第三方资源加载 + MVU 卡片互动 + 预设锁定修复
 
 适用于 `TavernInAGY v0.10.0`（已测试可干净应用到 `v0.10.0` tag 及上游 `main` `b268809`）。
 
@@ -21,13 +21,18 @@
   - 父窗口与沙箱共享 `SillyTavern.extensionSettings`，补齐 `$`/`jQuery`/`_`/`YAML` 与 `TavernHelper` 桥接；
   - `window.z` 补 `z.z` / `z.default` 自引用及 Zod v3→v4 常用别名；`mvu_zod.js` 自动接入原生 MVU Zod 校验；补齐 `window.parent.Mvu` 与 `Mvu.reloadInitVar(draft)`。
 
-### 2. 开场白脚本 `$$` 被破坏（正则引擎语义）
+### 2. 预设切换后仍沿用旧预设格式（预设锁定）
+
+- 在 `assembleSessionStart` / `assemblePreInvocation` 的注入内容末尾追加「当前预设锁定 · 最高优先级」提示，强制只遵循当前预设；旧预设（如「我即浪潮」）的提示词、身份自称、标签与输出格式全部作废。
+- 续写历史（`resumedStoryBlock`）里旧预设残留的 `<wave_plan>...</wave_plan>` / `<wave_options>...</wave_options>` 等包裹标签会在当前预设不使用它们时自动剥离。
+
+### 3. 开场白脚本 `$$` 被破坏（正则引擎语义）
 
 - TavernInAGY 的正则替换引擎此前把 `replaceString` 里的 `$$` 按 JS 原生替换模板折叠成 `$`，但 SillyTavern 实际是用回调函数替换，不会转义 `$$`。
 - 《魔法少女MVU测试》等卡的开场白 HTML 脚本里有几十处 `var $$ = function(...)`（`querySelectorAll` 辅助函数），被折叠后变成重复声明 `var $`，`bindEvents()` 直接抛 `querySelectorAll is not a function`，缔约书封签、填表、铸印按钮全部失效。
 - 现在仅解析 `{{match}}`、`$0`~`$n`、`$<name>`，其余 `$` 序列（`$$`、`$&` 等）原样保留，对齐 SillyTavern 语义。
 
-### 3. 助手脚本 MVU 面板无法挂载（`#chat` 兼容宿主）
+### 4. 助手脚本 MVU 面板无法挂载（`#chat` 兼容宿主）
 
 - 卡片的立绘状态栏、事件推进器、NPC 控制台等助手脚本都会往父页面寻找 `#chat .mes .mes_block` 挂载面板；TavernInAGY 用 React 渲染楼层，没有这套 DOM，导致脚本静默跳过挂载，进入游戏后 MVU 面板完全不出现。
 - 现在在聊天流底部提供一个 `#chat > .mes > .mes_block` 兼容宿主：
@@ -69,6 +74,7 @@ node scripts/install-plugin.mjs --skip-build
 - `src/agy/mcp-server.ts`
 - `src/core/card-parser.ts`
 - `src/core/regex-engine.ts`
+- `src/core/prompt-assembler.ts`
 - `src/ui/App.tsx`
 - `src/ui/MvuZodRuntimeHost.tsx`
 - `src/ui/sandbox-shim.ts`
